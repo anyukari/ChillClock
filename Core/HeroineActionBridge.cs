@@ -303,6 +303,9 @@ internal static class HeroineActionBridge
     /// <summary>我们最近一次交给游戏语音系统（VoiceManager）播的那条挂在哪个 player 上。</summary>
     private static object _nativePlayer;
 
+    /// <summary>我们交给那个 player 的 clip：player 是游戏池子里的，放完会被复用，只认 clip 才知道它还是不是我们的。</summary>
+    private static AudioClip _nativeClip;
+
     /// <summary>
     /// 游戏是不是正在放它自己的演出。
     ///
@@ -1107,6 +1110,15 @@ internal static class HeroineActionBridge
         if (!Enabled || clip == null || string.IsNullOrEmpty(clipName) || !EnsureVoiceManager())
             return false;
 
+        // 她自己的台词正在等回调（_isFinishedVoice=false）时不借游戏的 player：池子满了 Play 会挑一个
+        // 正在用的 player 重放，而 AudioPlayer.Play/Stop 会先清掉它的回调 → 她那句永远"没说完"，
+        // 一直张嘴、点不动（实测卡死）。这时退回我们自己的 AudioSource。
+        if (IsGameVoiceBusy())
+        {
+            Plugin.Log.LogInfo("[Chill Clock] 游戏语音还没收尾，这句不走游戏语音系统：" + clipName);
+            return false;
+        }
+
         var injected = false;
         try
         {
@@ -1116,6 +1128,7 @@ internal static class HeroineActionBridge
             if (player != null)
             {
                 _nativePlayer = player;
+                _nativeClip = clip;
                 return true;
             }
         }
@@ -1162,9 +1175,19 @@ internal static class HeroineActionBridge
     public static void StopNativeVoice()
     {
         var player = _nativePlayer;
+        var ours = NativePlayerIsOurs(player);
         _nativePlayer = null;
+        _nativeClip = null;
         if (player == null)
             return;
+
+        // 句柄是旧的：我们那句早放完了，player 已被游戏拿去放她自己的台词。
+        // 这时 Stop() 会清掉游戏的回调，她就卡在"一直在说话"的状态里出不来。
+        if (!ours)
+        {
+            Plugin.Log.LogInfo("[Chill Clock] 游戏 player 上已经不是我们的语音，不去停它" + DescribePlayer(player));
+            return;
+        }
 
         try
         {
@@ -1193,9 +1216,9 @@ internal static class HeroineActionBridge
 
         try
         {
-            var prop = player.GetType().GetProperty("AudioSource", BindingFlags.Instance | BindingFlags.Public);
-            if (prop?.GetValue(player) is AudioSource source && source != null)
-                return source.isPlaying;
+            var source = PlayerSource(player);
+            if (source != null)
+                return source.clip == _nativeClip && source.isPlaying;
         }
         catch
         {
@@ -1203,6 +1226,42 @@ internal static class HeroineActionBridge
         }
 
         return true;
+    }
+
+    private static string DescribePlayer(object player)
+    {
+        try
+        {
+            var s = PlayerSource(player);
+            return s == null ? "（source=null）" : "（现在挂的 clip=" + (s.clip != null ? s.clip.name : "null") + "，isPlaying=" + s.isPlaying + "）";
+        }
+        catch (Exception e)
+        {
+            return "（读不到：" + e.Message + "）";
+        }
+    }
+
+    private static AudioSource PlayerSource(object player)
+    {
+        var prop = player.GetType().GetProperty("AudioSource", BindingFlags.Instance | BindingFlags.Public);
+        return prop?.GetValue(player) as AudioSource;
+    }
+
+    /// <summary>这个 player 上挂的还是不是我们那条 clip（问不出来时按"是"处理，保持原来的行为）。</summary>
+    private static bool NativePlayerIsOurs(object player)
+    {
+        if (player == null || _nativeClip == null)
+            return false;
+
+        try
+        {
+            var source = PlayerSource(player);
+            return source == null || source.clip == _nativeClip;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     // ---------- 解析 ----------
