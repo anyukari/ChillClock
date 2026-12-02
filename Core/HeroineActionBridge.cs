@@ -303,6 +303,9 @@ internal static class HeroineActionBridge
     /// <summary>我们最近一次交给游戏语音系统（VoiceManager）播的那条挂在哪个 player 上。</summary>
     private static object _nativePlayer;
 
+    /// <summary>我们交给那个 player 的 clip：player 是游戏池子里的，放完会被复用，只认 clip 才知道它还是不是我们的。</summary>
+    private static AudioClip _nativeClip;
+
     /// <summary>
     /// 游戏是不是正在放它自己的演出。
     ///
@@ -1097,25 +1100,36 @@ internal static class HeroineActionBridge
     }
 
     /// <summary>
-    /// 把外部加载的语音交给游戏自己的语音系统播放。
+    /// 把外部加载的语音交给游戏自己的语音系统播放（音量和静音跟随游戏设置）。
     /// 只调 VoiceManager.Play，绝不调 HeroineVoiceController.PlayVoice：
     /// 后者会先把 _isFinishedVoice 置 false 再调 Play，一旦 Play 返回 null 就直接
     /// return、标志永远卡在 false，之后游戏所有非剧情语音都会被它的守卫静默丢掉。
+    ///
+    /// 注意：调用前由调用方确认游戏当前没有在说话（让路逻辑不在本方法内处理，
+    /// 返回 false 仅表示游戏语音系统不可用或当前无空闲 player）。
     /// </summary>
     public static bool TryPlayNative(string clipName, AudioClip clip)
     {
         if (!Enabled || clip == null || string.IsNullOrEmpty(clipName) || !EnsureVoiceManager())
             return false;
 
-        var injected = false;
+        var dict = _voiceClips;
+        var had = false;
+        object previous = null;
+        var modified = false;
         try
         {
-            _voiceClips[clipName] = clip;
-            injected = true;
+            had = dict.Contains(clipName);
+            if (had)
+                previous = dict[clipName];
+            dict[clipName] = clip;
+            modified = true;
+
             var player = PlayThroughVoiceManager(clipName);
             if (player != null)
             {
                 _nativePlayer = player;
+                _nativeClip = clip;
                 return true;
             }
         }
@@ -1124,16 +1138,24 @@ internal static class HeroineActionBridge
             Plugin.Log.LogWarning("[Chill Clock] native voice failed: " + e.Message);
             ResetVoiceManager();
         }
-
-        if (injected)
+        finally
         {
-            try
+            // AudioManager<T>.RunPlayer 在返回前已同步从 _audioClipDict 取完 AudioClip 并赋给 AudioSource.clip；
+            // 立刻把字典还原，避免覆盖游戏同名台词（否则游戏再播同名句会拿到我们的 clip 实例，
+            // 导致 StillOurs 误判为己方语音，或 LRU 销毁 clip 后游戏原台词静音）。
+            if (modified)
             {
-                _voiceClips.Remove(clipName);
-            }
-            catch
-            {
-                // ignore
+                try
+                {
+                    if (had)
+                        dict[clipName] = previous;
+                    else
+                        dict.Remove(clipName);
+                }
+                catch
+                {
+                    // ignore
+                }
             }
         }
 
@@ -1162,9 +1184,19 @@ internal static class HeroineActionBridge
     public static void StopNativeVoice()
     {
         var player = _nativePlayer;
+        var ours = StillOurs(out var source);
         _nativePlayer = null;
-        if (player == null)
+        _nativeClip = null;
+        if (!ours)
+        {
+            // 句柄已过期：我们那句已自然播完（AudioPlayer.Finish 会把 clip 置 null），
+            // 或 player 已被游戏拿去播她自己的台词。AudioPlayer.Stop() 会把 _callback 置 null，
+            // 误停游戏台词会让 HeroineVoiceController.PlayVoice 永远收不到结束回调、_isFinishedVoice 卡在 false。
+            if (source != null && source.clip != null)
+                Plugin.Log.LogInfo("[Chill Clock] 游戏 player 已被复用（clip=" + source.clip.name +
+                                   "，isPlaying=" + source.isPlaying + "），不去停它");
             return;
+        }
 
         try
         {
@@ -1181,28 +1213,34 @@ internal static class HeroineActionBridge
     /// <summary>
     /// 我们那条语音在游戏语音系统里是不是还在响。
     ///
-    /// 游戏自己开口时会把它 Stop 掉，这时候 isPlaying 就变 false —— 用它来判断
-    /// "我们的话被游戏掐了"，比按时间估准得多。问不出来时按"还在放"处理，
-    /// 免得误伤正常播放。
+    /// 仅当 player 上挂的仍是我们的 clip 且 isPlaying 为 true 时返回 true：
+    /// 游戏自己开口时会把 player 停掉并复用（clip 被清空或换掉），此时返回 false，
+    /// 既能准确识别"我们的话被掐断"，又不会把游戏复用该 player 播的新台词误当成我们还在响。
+    /// 反射读不到 AudioSource 时按"还在放"兜底，避免误伤正常播放。
     /// </summary>
-    public static bool IsNativeVoicePlaying()
+    public static bool IsNativeVoicePlaying() => StillOurs(out var s) && (s == null || s.isPlaying);
+
+    /// <summary>
+    /// 我们借用的 player 上挂的还是不是我们的 clip（反射读不到 AudioSource 时按"是"兜底，保持既有行为）。
+    /// </summary>
+    private static bool StillOurs(out AudioSource source)
     {
-        var player = _nativePlayer;
-        if (player == null)
+        source = null;
+        if (_nativePlayer == null || _nativeClip == null)
             return false;
 
         try
         {
-            var prop = player.GetType().GetProperty("AudioSource", BindingFlags.Instance | BindingFlags.Public);
-            if (prop?.GetValue(player) is AudioSource source && source != null)
-                return source.isPlaying;
+            source = _nativePlayer.GetType()
+                .GetProperty("AudioSource", BindingFlags.Instance | BindingFlags.Public)
+                ?.GetValue(_nativePlayer) as AudioSource;
         }
         catch
         {
-            // ignore
+            return true;
         }
 
-        return true;
+        return source == null || source.clip == _nativeClip;
     }
 
     // ---------- 解析 ----------
