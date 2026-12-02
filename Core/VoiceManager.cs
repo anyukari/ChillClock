@@ -1084,23 +1084,6 @@ internal sealed class VoiceManager
                 if (_abortRequested)
                     break;
 
-                // 游戏自己开口了（它的 VoiceManager.Stop() 会把我们的音频一起掐断）：
-                // 以前这里直接把整段作废 —— 用户听到的就是"讲到一半突然断了"。
-                // 现在改成**等它说完再继续**，整段能一句不落地讲完。
-                if (IsGameVoiceBusySafe())
-                {
-                    // 最多等 3 秒：等太久她会僵在那儿，比断掉更怪。
-                    var waitUntil = Time.realtimeSinceStartup + 3f;
-                    while (IsGameVoiceBusySafe() && Time.realtimeSinceStartup < waitUntil)
-                    {
-                        _lastChainTick = Time.realtimeSinceStartup;
-                        yield return null;
-                    }
-
-                    if (_abortRequested)
-                        break;
-                }
-
                 RequestClip(file);
 
                 // 等待解码：用**真实时间**做闸门。
@@ -1109,11 +1092,14 @@ internal sealed class VoiceManager
                 // _chainRunning 卡在 true —— 表现就是"点她没反应、走神也不提醒"。
                 _chainStage = "等解码 " + file;
                 var loadDeadline = Time.realtimeSinceStartup + LoadTimeout;
-                while (GetClip(file) == null && Time.realtimeSinceStartup < loadDeadline)
+                while (GetClip(file) == null && !_abortRequested && Time.realtimeSinceStartup < loadDeadline)
                 {
                     _lastChainTick = Time.realtimeSinceStartup;
                     yield return null;
                 }
+
+                if (_abortRequested)
+                    break;
 
                 var clip = GetClip(file);
                 if (clip == null)
@@ -1153,6 +1139,28 @@ internal sealed class VoiceManager
                         if (firstLine)
                             break;      // 整段第一句就不该说：这一段作废
                         continue;
+                    }
+                }
+
+                // 游戏自己开口了（解码前或解码期间开口都算）：先等她说完，最多等 3 秒；
+                // 超时她还在说就直接让路，不再换通道硬说，避免叠声或抢她的状态。
+                if (IsGameVoiceBusySafe())
+                {
+                    _chainStage = "等游戏语音";
+                    var waitUntil = Time.realtimeSinceStartup + 3f;
+                    while (IsGameVoiceBusySafe() && !_abortRequested && Time.realtimeSinceStartup < waitUntil)
+                    {
+                        _lastChainTick = Time.realtimeSinceStartup;
+                        yield return null;
+                    }
+
+                    if (_abortRequested)
+                        break;
+
+                    if (IsGameVoiceBusySafe())
+                    {
+                        Plugin.Log.LogInfo("[Chill Clock] 游戏语音持续超过 3 秒，本段让路跳过：" + file);
+                        break;
                     }
                 }
 
@@ -1219,6 +1227,11 @@ internal sealed class VoiceManager
         if (string.IsNullOrEmpty(name))
             return false;
 
+        if (_source.isPlaying)
+        {
+            try { _source.Stop(); } catch { }
+        }
+
         var native = false;
         try
         {
@@ -1261,10 +1274,9 @@ internal sealed class VoiceManager
             {
                 if (IsInterrupted(clip, waited))
                 {
-                    // 只有"用户点了结束通话"这一种情况不重放：
-                    // 那种时候我们的声音必须彻底停掉，重放会让嘴继续动。
+                    // 已主动打断（番茄钟到点、结束通话等）时直接退出，不再重放也不再补字幕：
                     // 其它打断（动作小声音、她开口）仍旧照老规矩 —— 短音重放、长音让路。
-                    if (_noResumeAfterCut)
+                    if (_abortRequested || _noResumeAfterCut)
                         yield break;
 
                     if (GameVoiceRecent)
@@ -1335,8 +1347,8 @@ internal sealed class VoiceManager
         {
             if (IsInterrupted(clip, elapsed))
             {
-                // 同上：只有"点了结束通话"之后不再重放
-                if (_noResumeAfterCut)
+                // 同上：已主动打断（番茄钟到点、结束通话等）后直接退出，不再重放
+                if (_abortRequested || _noResumeAfterCut)
                     yield break;
 
                 if (GameVoiceRecent)
